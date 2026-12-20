@@ -1,9 +1,9 @@
 <?php
 declare(strict_types=1);
 
-// Each installation has its own temporary edit log. A separate lock file
+// Each named document has its own temporary edit log. A separate lock file
 // keeps reads and atomic replacements synchronized across PHP workers.
-function syncDocument(): void
+function syncDocument(string $name): void
 {
     header('Content-Type: application/json; charset=utf-8');
     header('Cache-Control: no-store');
@@ -27,7 +27,8 @@ function syncDocument(): void
             throw new InvalidArgumentException('Invalid sync request');
         }
 
-        $path = sys_get_temp_dir() . '/edit-' . hash('sha256', __FILE__);
+        $documentKey = $name === '' ? __FILE__ : __FILE__ . "\0" . $name;
+        $path = sys_get_temp_dir() . '/edit-' . hash('sha256', $documentKey);
         $lock = fopen($path . '.lock', 'c');
         if (!$lock || !flock($lock, LOCK_EX)) {
             throw new RuntimeException('Cannot lock document');
@@ -125,17 +126,24 @@ function validateEdit(mixed $edit): void
     }
 }
 
+$name = $_GET['name'] ?? '';
+if (!is_string($name) || preg_match('//u', $name) !== 1) {
+    http_response_code(400);
+    header('Content-Type: text/plain; charset=utf-8');
+    exit('Invalid editor name');
+}
 if (isset($_GET['sync'])) {
-    syncDocument();
+    syncDocument($name);
     exit;
 }
+$escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>edit</title>
+    <title>edit<?= $name === '' ? '' : ' — ' . $escapedName ?></title>
     <link rel="stylesheet" href="vendor/highlight.js/github.min.css">
     <style>
         html, body {
@@ -168,6 +176,14 @@ if (isset($_GET['sync'])) {
             background: #fff;
             color: inherit;
             font: inherit;
+        }
+        #editor-name {
+            margin-left: auto;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-weight: 600;
         }
         #editor-pane {
             position: relative;
@@ -259,6 +275,7 @@ if (isset($_GET['sync'])) {
     <select id="language">
         <option value="plaintext">Plain text</option>
     </select>
+    <span id="editor-name" dir="auto" title="<?= $escapedName ?>"<?= $name === '' ? ' hidden' : '' ?>><?= $escapedName ?></span>
 </header>
 <main id="editor-pane">
     <div id="highlight-viewport" aria-hidden="true">
@@ -279,7 +296,36 @@ if (isset($_GET['sync'])) {
     const highlightViewport = document.getElementById('highlight-viewport');
     const highlightText = document.getElementById('highlight-text');
     const highlightCode = document.getElementById('highlight-code');
-    const highlightingPreference = 'edit:syntax:' + location.pathname;
+    const queryEditorName = <?= json_encode($name, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_THROW_ON_ERROR) ?>;
+
+    function nameFromLocation() {
+        const fragment = location.hash.slice(1);
+        if (fragment === '') {
+            return queryEditorName;
+        }
+        try {
+            return decodeURIComponent(fragment);
+        } catch {
+            return fragment;
+        }
+    }
+
+    const editorName = nameFromLocation();
+    const editorNameLabel = document.getElementById('editor-name');
+    editorNameLabel.textContent = editorName;
+    editorNameLabel.title = editorName;
+    editorNameLabel.hidden = editorName === '';
+    document.title = editorName === '' ? 'edit' : 'edit — ' + editorName;
+    window.addEventListener('hashchange', () => {
+        if (nameFromLocation() !== editorName) {
+            // Fragment navigation doesn't normally load a new page. Reload
+            // so the new document gets its own synchronization state.
+            location.reload();
+        }
+    });
+
+    const highlightingPreference = 'edit:syntax:' + location.pathname +
+        (editorName === '' ? '' : '?name=' + encodeURIComponent(editorName));
     let highlightFrame = null;
 
     // Keep the native textarea as the editable surface. The highlighted
@@ -360,6 +406,14 @@ if (isset($_GET['sync'])) {
     new ResizeObserver(syncHighlightScroll).observe(editor);
 
     const endpoint = new URL(location.href);
+    // URL fragments stay in the browser. Send the selected name as a query
+    // parameter on sync requests so PHP can locate the matching edit log.
+    endpoint.hash = '';
+    if (editorName === '') {
+        endpoint.searchParams.delete('name');
+    } else {
+        endpoint.searchParams.set('name', editorName);
+    }
     endpoint.searchParams.set('sync', '1');
     const actor = Array.from(crypto.getRandomValues(new Uint8Array(16)),
         byte => byte.toString(16).padStart(2, '0')).join('');
