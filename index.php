@@ -1,8 +1,70 @@
 <?php
 declare(strict_types=1);
 
-// Each named document has its own temporary edit log. A separate lock file
-// keeps reads and atomic replacements synchronized across PHP workers.
+const MAX_CHARACTERS = 10000;
+const MAX_DOCUMENTS_PER_IP = 10;
+const MAX_DOCUMENTS = 100;
+
+// All documents in an installation share a lock so creation, eviction and
+// updates cannot race across PHP workers. Filenames sort by creation time
+// and include the creator's hashed IP address and the document key.
+function documentDirectory(): string
+{
+    $directory = sys_get_temp_dir() . '/edit-' . hash('sha256', __FILE__) . '-documents';
+    if (!is_dir($directory) && !@mkdir($directory, 0700) && !is_dir($directory)) {
+        throw new RuntimeException('Cannot create document directory');
+    }
+    return $directory;
+}
+
+function documentFiles(string $directory): array
+{
+    $files = glob($directory . '/*.json');
+    if ($files === false) {
+        throw new RuntimeException('Cannot list documents');
+    }
+    return $files;
+}
+
+function newDocumentPath(string $directory, array $files, string $key): string
+{
+    $ip = hash('sha256', $_SERVER['REMOTE_ADDR'] ?? '');
+    $owned = array_values(array_filter($files, static fn(string $file): bool =>
+        explode('-', basename($file), 3)[1] === $ip));
+    while (count($owned) >= MAX_DOCUMENTS_PER_IP) {
+        $oldest = array_shift($owned);
+        if (!unlink($oldest)) {
+            throw new RuntimeException('Cannot evict document');
+        }
+        $files = array_values(array_diff($files, [$oldest]));
+    }
+    while (count($files) >= MAX_DOCUMENTS) {
+        if (!unlink(array_shift($files))) {
+            throw new RuntimeException('Cannot evict document');
+        }
+    }
+    return $directory . '/' . sprintf('%020d', (int) (microtime(true) * 1000000))
+        . '-' . $ip . '-' . $key . '.json';
+}
+
+// Count each character ID once, including deletions already applied by
+// other participants. This is the server-side counterpart of the RGA.
+function applyCharacterEdit(array &$live, array &$deleted, array $edit, int $length): void
+{
+    foreach ($edit['removed'] as $id) {
+        unset($live[$id]);
+        $deleted[$id] = true;
+    }
+    [$actor, $start] = explode(':', $edit['id']);
+    $start = (int) $start;
+    for ($i = 0; $i < $length; $i++) {
+        $id = $actor . ':' . ($start + $i);
+        if (!isset($deleted[$id])) {
+            $live[$id] = true;
+        }
+    }
+}
+
 function syncDocument(string $name): void
 {
     header('Content-Type: application/json; charset=utf-8');
@@ -14,6 +76,7 @@ function syncDocument(string $name): void
     }
 
     $lock = null;
+    $legacyLock = null;
     $temporary = null;
     try {
         $request = json_decode(file_get_contents('php://input'), true, 512, JSON_THROW_ON_ERROR);
@@ -27,16 +90,55 @@ function syncDocument(string $name): void
             throw new InvalidArgumentException('Invalid sync request');
         }
 
-        $documentKey = $name === '' ? __FILE__ : __FILE__ . "\0" . $name;
-        $path = sys_get_temp_dir() . '/edit-' . hash('sha256', $documentKey);
-        $lock = fopen($path . '.lock', 'c');
+        $documentKey = hash('sha256', $name === '' ? __FILE__ : __FILE__ . "\0" . $name);
+        $directory = documentDirectory();
+        $lock = fopen($directory . '/.lock', 'c');
         if (!$lock || !flock($lock, LOCK_EX)) {
             throw new RuntimeException('Cannot lock document');
         }
-        $changed = !is_file($path . '.json');
-        $state = $changed
-            ? ['epoch' => bin2hex(random_bytes(16)), 'edits' => [], 'clocks' => [], 'language' => 'plaintext']
-            : json_decode(file_get_contents($path . '.json'), true, 512, JSON_THROW_ON_ERROR);
+
+        $files = documentFiles($directory);
+        $path = null;
+        foreach ($files as $file) {
+            if (str_ends_with($file, '-' . $documentKey . '.json')) {
+                $path = $file;
+                break;
+            }
+        }
+
+        $changed = false;
+        if ($path !== null) {
+            $state = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+        } else {
+            // Existing installations used individual files without creator
+            // metadata. Adopt one into the managed directory on first access.
+            $legacyPath = sys_get_temp_dir() . '/edit-' . $documentKey;
+            if (is_file($legacyPath . '.json')) {
+                $legacyLock = fopen($legacyPath . '.lock', 'c');
+                if (!$legacyLock || !flock($legacyLock, LOCK_EX)) {
+                    throw new RuntimeException('Cannot lock legacy document');
+                }
+                $state = json_decode(file_get_contents($legacyPath . '.json'), true, 512, JSON_THROW_ON_ERROR);
+                if ($request['epoch'] === null || $request['epoch'] === $state['epoch']) {
+                    $path = newDocumentPath($directory, $files, $documentKey);
+                    if (!rename($legacyPath . '.json', $path)) {
+                        throw new RuntimeException('Cannot migrate document');
+                    }
+                }
+            } elseif ($request['epoch'] === null) {
+                $path = newDocumentPath($directory, $files, $documentKey);
+                $state = ['epoch' => bin2hex(random_bytes(16)), 'edits' => [], 'clocks' => [], 'language' => 'plaintext'];
+                $changed = true;
+            }
+        }
+
+        // An evicted editor must not recreate its document on every poll.
+        // Visiting the URL again starts a new session explicitly.
+        if ($path === null || ($request['epoch'] !== null && $request['epoch'] !== $state['epoch'])) {
+            http_response_code(410);
+            echo '{"error":"Document deleted"}';
+            return;
+        }
 
         $sameEpoch = $request['epoch'] === $state['epoch'];
         $revision = $sameEpoch ? $request['revision'] : 0;
@@ -44,9 +146,15 @@ function syncDocument(string $name): void
             throw new InvalidArgumentException('Invalid revision');
         }
 
+        $limitReached = false;
         if ($sameEpoch && $request['edits']) {
             $known = array_column($state['edits'], 'id');
             $known = array_fill_keys($known, true);
+            $live = [];
+            $deleted = [];
+            foreach ($state['edits'] as $previous) {
+                applyCharacterEdit($live, $deleted, $previous, preg_match_all('/./us', $previous['text']));
+            }
             foreach ($request['edits'] as $edit) {
                 validateEdit($edit);
                 // Retries can include edits committed before the connection failed.
@@ -57,6 +165,28 @@ function syncDocument(string $name): void
                         throw new InvalidArgumentException('Overlapping character IDs');
                     }
                     $length = preg_match_all('/./us', $edit['text']);
+                    $removedCount = 0;
+                    foreach (array_unique($edit['removed']) as $id) {
+                        if (isset($live[$id])) {
+                            $removedCount++;
+                        }
+                    }
+                    $size = count($live);
+                    $newSize = $size - $removedCount + $length;
+                    // Legacy documents above the limit can still be reduced.
+                    if ($newSize > MAX_CHARACTERS && $newSize > $size) {
+                        $limitReached = true;
+                        break;
+                    }
+                    if ($edit['after'] !== '' && !isset($live[$edit['after']]) && !isset($deleted[$edit['after']])) {
+                        throw new InvalidArgumentException('Unknown insertion position');
+                    }
+                    foreach ($edit['removed'] as $id) {
+                        if (!isset($live[$id]) && !isset($deleted[$id])) {
+                            throw new InvalidArgumentException('Unknown removed character');
+                        }
+                    }
+                    applyCharacterEdit($live, $deleted, $edit, $length);
                     $state['clocks'][$actor] = $start + max(0, $length - 1);
                     if (isset($edit['language'])) {
                         $state['language'] = $edit['language'];
@@ -70,10 +200,10 @@ function syncDocument(string $name): void
 
         if ($changed) {
             $json = json_encode($state, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
-            $temporary = tempnam(sys_get_temp_dir(), 'edit-');
+            $temporary = tempnam($directory, 'edit-');
             if ($temporary === false
                 || file_put_contents($temporary, $json) !== strlen($json)
-                || !rename($temporary, $path . '.json')) {
+                || !rename($temporary, $path)) {
                 throw new RuntimeException('Cannot save document');
             }
             $temporary = null;
@@ -82,8 +212,9 @@ function syncDocument(string $name): void
         echo json_encode([
             'epoch' => $state['epoch'],
             'revision' => count($state['edits']),
-            'edits' => array_slice($state['edits'], $revision),
+            'edits' => array_slice($state['edits'], $limitReached ? 0 : $revision),
             'language' => $state['language'] ?? 'plaintext',
+            'limitReached' => $limitReached,
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
     } catch (InvalidArgumentException | JsonException $error) {
         http_response_code(400);
@@ -98,6 +229,9 @@ function syncDocument(string $name): void
         }
         if (is_resource($lock)) {
             fclose($lock);
+        }
+        if (is_resource($legacyLock)) {
+            fclose($legacyLock);
         }
     }
 }
@@ -310,6 +444,7 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     const highlightViewport = document.getElementById('highlight-viewport');
     const highlightText = document.getElementById('highlight-text');
     const highlightCode = document.getElementById('highlight-code');
+    const maxCharacters = <?= MAX_CHARACTERS ?>;
     const queryEditorName = <?= json_encode($name, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_THROW_ON_ERROR) ?>;
 
     function nameFromLocation() {
@@ -528,12 +663,22 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     let composing = false;
     let resumeSync = null;
     let beforeEdit = null;
+    let stopped = false;
+    let notice = '';
+    let noticeUntil = 0;
 
     function schedule(delay) {
         clearTimeout(timer);
-        if (!syncing && !composing) {
+        if (!syncing && !composing && !stopped) {
             timer = setTimeout(sync, delay);
         }
+    }
+
+    function showNotice(message) {
+        notice = message;
+        noticeUntil = Date.now() + 5000;
+        status.textContent = message;
+        status.hidden = false;
     }
 
     function captureSelection(inputType) {
@@ -547,6 +692,17 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         const old = visible.map(node => node.character);
         const text = Array.from(editor.value.toWellFormed ?
             editor.value.toWellFormed() : editor.value);
+        if (text.length > maxCharacters && text.length > old.length) {
+            const previous = old.join('');
+            const start = beforeEdit ? old.slice(0, beforeEdit.start).join('').length
+                : Math.min(editor.selectionStart, previous.length);
+            const end = beforeEdit ? old.slice(0, beforeEdit.end).join('').length : start;
+            editor.value = previous;
+            editor.setSelectionRange(start, end);
+            beforeEdit = null;
+            showNotice('Maximum ' + maxCharacters.toLocaleString() + ' characters');
+            return;
+        }
         const commonLength = Math.min(old.length, text.length);
         let prefix = 0;
         let suffix = 0;
@@ -614,6 +770,14 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
                 cache: 'no-store',
                 signal: AbortSignal.timeout(10000),
             });
+            if (response.status === 410) {
+                stopped = true;
+                editor.readOnly = true;
+                language.disabled = true;
+                status.textContent = 'Document deleted · reload to create it again';
+                status.hidden = false;
+                return;
+            }
             if (!response.ok) {
                 throw new Error('HTTP ' + response.status);
             }
@@ -623,21 +787,27 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
             if (composing) {
                 await new Promise(resolve => { resumeSync = resolve; });
             }
-            if (update.epoch !== epoch) {
-                const draft = pending.some(edit => edit.text || edit.removed.length) ? editor.value : '';
-                const draftLanguage = pending.reduce((value, edit) => edit.language ?? value, null);
+            if (update.limitReached) {
+                // The server accepted a prefix of our edits. Rebuild from
+                // its authoritative history to remove rejected local edits.
+                const start = editor.selectionStart;
+                const end = editor.selectionEnd;
+                const accepted = new Set(update.edits.map(edit => edit.id));
+                const languageEdit = pending.reduce((value, edit) =>
+                    accepted.has(edit.id) ? value : edit.language ?? value, null);
                 resetDocument();
                 pending = [];
                 renderRemote(update.edits);
-                // If temporary server state was lost while editing offline,
-                // recover the local draft in the new shared document.
-                if (draft) {
-                    editor.value += draft;
-                    recordInput();
+                editor.setSelectionRange(Math.min(start, editor.value.length),
+                    Math.min(end, editor.value.length));
+                if (languageEdit !== null && languageEdit !== update.language) {
+                    recordLanguage(languageEdit);
                 }
-                if (draftLanguage !== null) {
-                    recordLanguage(draftLanguage);
-                }
+                showNotice('Maximum ' + maxCharacters.toLocaleString() + ' characters · unsynced text edits rejected');
+            } else if (update.epoch !== epoch) {
+                resetDocument();
+                pending = [];
+                renderRemote(update.edits);
             } else {
                 pending.splice(0, submitted.length);
                 if (update.edits.some(edit => !applied.has(edit.id))) {
@@ -660,7 +830,12 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
             }
             editor.readOnly = false;
             language.disabled = !window.hljs;
-            status.hidden = true;
+            if (Date.now() < noticeUntil) {
+                status.textContent = notice;
+                status.hidden = false;
+            } else {
+                status.hidden = true;
+            }
             if (pending.length) {
                 delay = 0;
             }
