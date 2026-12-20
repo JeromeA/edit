@@ -230,7 +230,7 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
             width: max-content;
             min-width: 100%;
         }
-        #highlight-code, #highlight-code span {
+        #highlight-code {
             font: inherit;
             letter-spacing: inherit;
             white-space: inherit;
