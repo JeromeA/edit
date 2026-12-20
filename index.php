@@ -35,7 +35,7 @@ function syncDocument(string $name): void
         }
         $changed = !is_file($path . '.json');
         $state = $changed
-            ? ['epoch' => bin2hex(random_bytes(16)), 'edits' => [], 'clocks' => []]
+            ? ['epoch' => bin2hex(random_bytes(16)), 'edits' => [], 'clocks' => [], 'language' => 'plaintext']
             : json_decode(file_get_contents($path . '.json'), true, 512, JSON_THROW_ON_ERROR);
 
         $sameEpoch = $request['epoch'] === $state['epoch'];
@@ -58,6 +58,9 @@ function syncDocument(string $name): void
                     }
                     $length = preg_match_all('/./us', $edit['text']);
                     $state['clocks'][$actor] = $start + max(0, $length - 1);
+                    if (isset($edit['language'])) {
+                        $state['language'] = $edit['language'];
+                    }
                     $state['edits'][] = $edit;
                     $known[$edit['id']] = true;
                     $changed = true;
@@ -80,6 +83,7 @@ function syncDocument(string $name): void
             'epoch' => $state['epoch'],
             'revision' => count($state['edits']),
             'edits' => array_slice($state['edits'], $revision),
+            'language' => $state['language'] ?? 'plaintext',
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
     } catch (InvalidArgumentException | JsonException $error) {
         http_response_code(400);
@@ -115,9 +119,19 @@ function validateEdit(mixed $edit): void
         || str_contains($edit['text'], "\r")
         || !is_array($edit['removed'] ?? null)
         || !array_is_list($edit['removed'])
-        || ($edit['text'] === '' && !$edit['removed'])
+        || ($edit['text'] === '' && !$edit['removed'] && !isset($edit['language']))
         || (int) substr($edit['id'], 33) + strlen($edit['text']) > 9007199254740991) {
         throw new InvalidArgumentException('Invalid edit');
+    }
+    // Language identifiers from the bundled Highlight.js build.
+    if (array_key_exists('language', $edit) && !in_array($edit['language'], [
+        'bash', 'c', 'cpp', 'csharp', 'css', 'diff', 'go', 'graphql', 'ini',
+        'java', 'javascript', 'json', 'kotlin', 'less', 'lua', 'makefile',
+        'markdown', 'objectivec', 'perl', 'php', 'php-template', 'plaintext',
+        'python', 'python-repl', 'r', 'ruby', 'rust', 'scss', 'shell', 'sql',
+        'swift', 'typescript', 'vbnet', 'wasm', 'xml', 'yaml',
+    ], true)) {
+        throw new InvalidArgumentException('Invalid language');
     }
     foreach ($edit['removed'] as $id) {
         if (!isCharacterId($id)) {
@@ -272,7 +286,7 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 <body>
 <header id="toolbar">
     <label for="language">Syntax highlighting</label>
-    <select id="language">
+    <select id="language" disabled>
         <option value="plaintext">Plain text</option>
     </select>
     <span id="editor-name" dir="auto" title="<?= $escapedName ?>"<?= $name === '' ? ' hidden' : '' ?>><?= $escapedName ?></span>
@@ -324,8 +338,6 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         }
     });
 
-    const highlightingPreference = 'edit:syntax:' + location.pathname +
-        (editorName === '' ? '' : '?name=' + encodeURIComponent(editorName));
     let highlightFrame = null;
 
     // Keep the native textarea as the editable surface. The highlighted
@@ -383,25 +395,8 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         for (const {id, name} of languages) {
             language.add(new Option(name, id));
         }
-        try {
-            const saved = localStorage.getItem(highlightingPreference);
-            if (languages.some(({id}) => id === saved)) {
-                language.value = saved;
-            }
-        } catch {
-            // Highlighting still works when browser storage is unavailable.
-        }
-    } else {
-        language.disabled = true;
     }
-    language.addEventListener('change', () => {
-        try {
-            localStorage.setItem(highlightingPreference, language.value);
-        } catch {
-            // The selection remains active for the current page.
-        }
-        scheduleHighlight();
-    });
+    language.addEventListener('change', () => recordLanguage(language.value));
     editor.addEventListener('scroll', syncHighlightScroll);
     new ResizeObserver(syncHighlightScroll).observe(editor);
 
@@ -593,6 +588,20 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         schedule(0);
     }
 
+    function recordLanguage(value) {
+        const edit = {
+            id: actor + ':' + (++clock),
+            after: '',
+            text: '',
+            removed: [],
+            language: value,
+        };
+        applyEdit(edit);
+        pending.push(edit);
+        scheduleHighlight();
+        schedule(0);
+    }
+
     async function sync() {
         syncing = true;
         const submitted = pending.slice();
@@ -615,7 +624,8 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
                 await new Promise(resolve => { resumeSync = resolve; });
             }
             if (update.epoch !== epoch) {
-                const draft = pending.length ? editor.value : '';
+                const draft = pending.some(edit => edit.text || edit.removed.length) ? editor.value : '';
+                const draftLanguage = pending.reduce((value, edit) => edit.language ?? value, null);
                 resetDocument();
                 pending = [];
                 renderRemote(update.edits);
@@ -625,6 +635,9 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
                     editor.value += draft;
                     recordInput();
                 }
+                if (draftLanguage !== null) {
+                    recordLanguage(draftLanguage);
+                }
             } else {
                 pending.splice(0, submitted.length);
                 if (update.edits.some(edit => !applied.has(edit.id))) {
@@ -633,7 +646,20 @@ $escapedName = htmlspecialchars($name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
             }
             epoch = update.epoch;
             revision = update.revision;
+
+            // The last language edit accepted by the server wins. Keep any
+            // newer local choice visible until its own request is acknowledged.
+            const selectedLanguage = pending.reduce((value, edit) => edit.language ?? value,
+                update.language ?? 'plaintext');
+            if (language.value !== selectedLanguage) {
+                language.value = selectedLanguage;
+                if (!language.value) {
+                    language.value = 'plaintext';
+                }
+                scheduleHighlight();
+            }
             editor.readOnly = false;
+            language.disabled = !window.hljs;
             status.hidden = true;
             if (pending.length) {
                 delay = 0;
